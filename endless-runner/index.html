@@ -1,0 +1,762 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+  <title>Dusk Dash</title>
+  <link href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap" rel="stylesheet">
+  <style>
+    * { margin:0; padding:0; box-sizing:border-box; }
+    body {
+      background:#f0f0f0;
+      display:flex;
+      justify-content:center;
+      align-items:center;
+      min-height:100vh;
+      overflow:hidden;
+      touch-action:none;
+    }
+    #gameCanvas {
+      display:block;
+      border:2px solid #333;
+    }
+    #fullscreenBtn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(0,0,0,0.6);
+      color: white;
+      border: none;
+      padding: 5px 10px;
+      font-family: 'Press Start 2P', monospace;
+      font-size: 10px;
+      cursor: pointer;
+      border-radius: 4px;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="gameCanvas" width="800" height="400"></canvas>
+  <button id="fullscreenBtn">FULLSCREEN</button>
+  <script>
+    const canvas = document.getElementById('gameCanvas');
+    const ctx = canvas.getContext('2d');
+    const fullscreenBtn = document.getElementById('fullscreenBtn');
+
+    // === FULLSCREEN ===
+    function isFullscreen() {
+      return !!(document.fullscreenElement || document.webkitFullscreenElement || document.mozFullScreenElement || document.msFullscreenElement);
+    }
+
+    function toggleFullscreen() {
+      if (isFullscreen()) {
+        if (document.exitFullscreen) document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+        else if (document.mozCancelFullScreen) document.mozCancelFullScreen();
+        else if (document.msExitFullscreen) document.msExitFullscreen();
+      } else {
+        const elem = canvas;
+        if (elem.requestFullscreen) elem.requestFullscreen();
+        else if (elem.webkitRequestFullscreen) elem.webkitRequestFullscreen();
+        else if (elem.mozRequestFullScreen) elem.mozRequestFullScreen();
+        else if (elem.msRequestFullscreen) elem.msRequestFullscreen();
+      }
+    }
+
+    function updateFullscreenButton() {
+      fullscreenBtn.textContent = isFullscreen() ? 'EXIT' : 'FULLSCREEN';
+    }
+
+    fullscreenBtn.addEventListener('click', () => {
+      toggleFullscreen();
+    });
+
+    document.addEventListener('fullscreenchange', updateFullscreenButton);
+    document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
+    document.addEventListener('mozfullscreenchange', updateFullscreenButton);
+    document.addEventListener('MSFullscreenChange', updateFullscreenButton);
+
+    // === ЗВУКИ (БЕЗ МУЗЫКИ) ===
+    let audioContext = null;
+    let isAudioUnlocked = false;
+
+    function initAudio() {
+      if (audioContext) return;
+      try {
+        audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        isAudioUnlocked = true;
+      } catch (e) {
+        console.log("Web Audio не поддерживается");
+      }
+    }
+
+    function playJumpSound() {
+      if (!isAudioUnlocked) return;
+      const osc = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 500;
+      gain.gain.value = 0.35;
+      gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.1);
+      osc.connect(gain);
+      gain.connect(audioContext.destination);
+      osc.start();
+      osc.stop(audioContext.currentTime + 0.1);
+    }
+
+    function playHitSound() {
+      if (!isAudioUnlocked) return;
+      
+      const osc = audioContext.createOscillator();
+      const gain = audioContext.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 180;
+      gain.gain.value = 0.6;
+      gain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.15);
+      osc.connect(gain);
+      gain.connect(audioContext.destination);
+      osc.start();
+      osc.stop(audioContext.currentTime + 0.15);
+
+      const noise = audioContext.createBufferSource();
+      const bufferSize = audioContext.sampleRate * 0.1;
+      const buffer = audioContext.createBuffer(1, bufferSize, audioContext.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      noise.buffer = buffer;
+      const noiseGain = audioContext.createGain();
+      noiseGain.gain.value = 0.3;
+      noiseGain.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.1);
+      noise.connect(noiseGain);
+      noiseGain.connect(audioContext.destination);
+      noise.start();
+      noise.stop(audioContext.currentTime + 0.1);
+    }
+
+    function vibrate() {
+      if (typeof navigator.vibrate === 'function') {
+        navigator.vibrate(150);
+      }
+    }
+
+    // === ИГРОВАЯ ЛОГИКА ===
+    const GROUND_HEIGHT = 40;
+    const PLAYER_H = 60;
+    const PLAYER_W = 40;
+    const CW = 800;
+    const CH = 400;
+
+    let score = 0;
+    let highScore = 0;
+    let speed = 3;
+    let lastObs = 0;
+    let gameState = 'playing';
+
+    try {
+      const saved = localStorage.getItem('duskDashHighScore');
+      if (saved !== null) {
+        highScore = parseInt(saved, 10);
+        if (isNaN(highScore)) highScore = 0;
+      }
+    } catch (e) {
+      highScore = 0;
+    }
+
+    const player = {
+      x: 100,
+      y: CH - GROUND_HEIGHT - PLAYER_H,
+      w: PLAYER_W,
+      h: PLAYER_H,
+      vy: 0,
+      grounded: false
+    };
+
+    let particles = [];
+    let confetti = [];
+    let trails = [];
+
+    const obstacles = [];
+    const clouds = [
+      { x: 100, y: 80, size: 30, speed: 0.5 },
+      { x: 300, y: 60, size: 40, speed: 0.7 },
+      { x: 500, y: 90, size: 25, speed: 0.4 },
+      { x: 700, y: 70, size: 35, speed: 0.6 }
+    ];
+
+    const stars = [];
+    for (let i = 0; i < 100; i++) {
+      stars.push({
+        x: Math.random() * CW,
+        y: Math.random() * (CH - GROUND_HEIGHT - 100),
+        size: 0.5 + Math.random() * 1.5,
+        driftSpeed: -0.1 - Math.random() * 0.2
+      });
+    }
+
+    let moon = { x: CW + 200, y: 120, radius: 25 };
+
+    const keys = {};
+
+    window.addEventListener('keydown', e => {
+      keys[e.code] = true;
+      if ((e.code === 'Space' || e.code === 'ArrowUp') && player.grounded && gameState === 'playing') {
+        player.vy = -15;
+        player.grounded = false;
+        initAudio();
+        playJumpSound();
+      }
+    });
+
+    window.addEventListener('keyup', e => {
+      keys[e.code] = false;
+    });
+
+    // ✅ ИСПРАВЛЕНО: handleReset принимает событие
+    function handleReset(event) {
+      if (gameState !== 'gameOver') return;
+
+      let clientX, clientY;
+      if (event.touches && event.touches.length > 0) {
+        clientX = event.touches[0].clientX;
+        clientY = event.touches[0].clientY;
+      } else {
+        clientX = event.clientX;
+        clientY = event.clientY;
+      }
+
+      const rect = canvas.getBoundingClientRect();
+      const x = ((clientX - rect.left) / rect.width) * canvas.width;
+      const y = ((clientY - rect.top) / rect.height) * canvas.height;
+      const btnX = canvas.width / 2 - 100 + 60;
+      const btnY = canvas.height / 2 + 30 + 60;
+      const dx = x - btnX;
+      const dy = y - btnY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist <= 60) resetGame();
+    }
+
+    canvas.addEventListener('click', e => {
+      if (gameState === 'playing' && player.grounded) {
+        player.vy = -15;
+        player.grounded = false;
+        initAudio();
+        playJumpSound();
+      } else {
+        handleReset(e); // ← передаём событие
+      }
+    });
+
+    canvas.addEventListener('touchstart', e => {
+      if (e.touches.length > 0) {
+        if (player.grounded && gameState === 'playing') {
+          player.vy = -15;
+          player.grounded = false;
+          initAudio();
+          playJumpSound();
+        } else {
+          handleReset(e); // ← передаём событие
+        }
+        e.preventDefault();
+      }
+    }, { passive: false });
+
+    function lerpColor(c1, c2, t) {
+      return [
+        Math.floor(c1[0] + (c2[0] - c1[0]) * t),
+        Math.floor(c1[1] + (c2[1] - c1[1]) * t),
+        Math.floor(c1[2] + (c2[2] - c1[2]) * t)
+      ];
+    }
+
+    function collides(a, b) {
+      return (
+        a.x < b.x + b.w &&
+        a.x + a.w > b.x &&
+        a.y < b.y + b.h &&
+        a.y + a.h > b.y
+      );
+    }
+
+    function drawWall(x, y, w, h) {
+      const bw = 16, bh = 12, gap = 2;
+      ctx.fillStyle = '#cccccc';
+      for (let row = 0; row < h; row += bh + gap) {
+        const offset = (Math.floor(row / (bh + gap)) % 2 === 0) ? 0 : bw / 2;
+        for (let col = offset; col < w; col += bw + gap) {
+          const cw = Math.min(bw, w - col);
+          const ch = Math.min(bh, h - row);
+          ctx.fillRect(x + col, y + row, cw, ch);
+        }
+      }
+    }
+
+    function drawBird(x, y, color, wingPhase, timestamp) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x - 30, y, 30, 15);
+
+      const cx = x - 15;
+      const cy = y + 7;
+      const wingAngle = Math.sin(wingPhase + timestamp * 0.01) * 0.6;
+
+      ctx.save();
+      ctx.translate(cx - 8, cy);
+      ctx.rotate(-wingAngle);
+      const r = parseInt(color.substr(1,2), 16);
+      const g = parseInt(color.substr(3,2), 16);
+      const b = parseInt(color.substr(5,2), 16);
+      ctx.fillStyle = `rgb(${Math.max(0, r-30)}, ${Math.max(0, g-30)}, ${Math.max(0, b-30)})`;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-15, -8);
+      ctx.lineTo(-10, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      ctx.save();
+      ctx.translate(cx + 8, cy);
+      ctx.rotate(wingAngle);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(15, -8);
+      ctx.lineTo(10, 5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = '#000';
+      ctx.fillRect(x - 18, y + 3, 4, 4);
+
+      ctx.fillStyle = '#FF5722';
+      ctx.beginPath();
+      ctx.moveTo(x - 30, y + 7);
+      ctx.lineTo(x - 22, y + 7);
+      ctx.lineTo(x - 30, y + 12);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    function drawCloud(x, y, size, alpha) {
+      ctx.fillStyle = `rgba(255, 255, 255, ${alpha})`;
+      ctx.beginPath();
+      ctx.arc(x, y, size, 0, Math.PI * 2);
+      ctx.arc(x + size * 0.8, y - size * 0.2, size * 0.8, 0, Math.PI * 2);
+      ctx.arc(x + size * 1.6, y, size * 0.9, 0, Math.PI * 2);
+      ctx.arc(x + size * 0.8, y + size * 0.2, size * 0.7, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    function explodePlayer() {
+      particles = [];
+      const count = 12;
+      for (let i = 0; i < count; i++) {
+        const angle = (Math.PI * 2 * i) / count;
+        const speed = 2 + Math.random() * 4;
+        particles.push({
+          x: player.x + player.w / 2,
+          y: player.y + player.h / 2,
+          radius: 4 + Math.random() * 6,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed,
+          life: 1.0,
+          decay: 0.02 + Math.random() * 0.02
+        });
+      }
+    }
+
+    function createConfetti() {
+      confetti = [];
+      const colors = ['#FF5252', '#4CAF50', '#2196F3', '#FFEB3B', '#9C27B0'];
+      const count = 100;
+      for (let i = 0; i < count; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const speed = 3 + Math.random() * 5;
+        confetti.push({
+          x: CW / 2,
+          y: CH / 2 - 100,
+          vx: Math.cos(angle) * speed,
+          vy: Math.sin(angle) * speed - 3,
+          color: colors[Math.floor(Math.random() * colors.length)],
+          life: 1.0,
+          decay: 0.01,
+          rotation: Math.random() * Math.PI * 2,
+          rotSpeed: (Math.random() - 0.5) * 0.1
+        });
+      }
+    }
+
+    function gameLoop(timestamp) {
+      ctx.clearRect(0, 0, CW, CH);
+
+      const phase = score % 10000;
+      let t = 0;
+      if (phase < 5000) t = Math.max(0, Math.min(1, (phase - 4000) / 1000));
+      else t = Math.max(0, Math.min(1, (9000 - phase) / 1000));
+
+      const daySky = [79, 192, 247];
+      const nightSky = [12, 20, 69];
+      const sky = lerpColor(daySky, nightSky, t);
+      ctx.fillStyle = `rgb(${sky[0]}, ${sky[1]}, ${sky[2]})`;
+      ctx.fillRect(0, 0, CW, CH);
+
+      const cloudAlpha = 0.9 + (0.7 - 0.9) * t;
+      clouds.forEach(cloud => {
+        cloud.x -= cloud.speed * (speed / 3) * 0.4;
+        if (cloud.x + cloud.size * 2 < 0) cloud.x = CW + cloud.size;
+        drawCloud(cloud.x, cloud.y, cloud.size, cloudAlpha);
+      });
+
+      if (t > 0.3) {
+        stars.forEach(star => {
+          star.x += star.driftSpeed;
+          if (star.x < -10) star.x = CW + 10;
+          ctx.fillStyle = `rgba(255, 255, 255, ${0.5 * t})`;
+          ctx.beginPath();
+          ctx.arc(star.x, star.y, star.size, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      }
+
+      if (t > 0.8) {
+        moon.x -= 0.05;
+        if (moon.x < -moon.radius) moon.x = CW + moon.radius;
+        const grad = ctx.createRadialGradient(moon.x - 5, moon.y - 5, 5, moon.x, moon.y, moon.radius);
+        grad.addColorStop(0, '#FFFFFF');
+        grad.addColorStop(1, '#B0BEC5');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(moon.x, moon.y, moon.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      if (player.grounded && speed > 2) {
+        const count = Math.min(2, Math.floor(speed / 6) + 1);
+        for (let i = 0; i < count; i++) {
+          trails.push({
+            x: player.x - 10 + Math.random() * 20,
+            y: player.y + player.h - 5 + Math.random() * 6,
+            life: 1.0,
+            decay: 0.02,
+            size: 2 + Math.random() * 3
+          });
+        }
+      }
+
+      for (let i = trails.length - 1; i >= 0; i--) {
+        const tr = trails[i];
+        tr.life -= tr.decay;
+        if (tr.life <= 0) {
+          trails.splice(i, 1);
+          continue;
+        }
+        ctx.globalAlpha = tr.life * 0.5;
+        ctx.fillStyle = 'rgba(180, 180, 190, 1)';
+        ctx.beginPath();
+        ctx.arc(tr.x, tr.y, tr.size, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+
+      if (gameState === 'playing') {
+        score++;
+        speed = 3 + score * 0.0015;
+
+        if (!player.grounded) {
+          player.vy += 0.6;
+          player.y += player.vy;
+        }
+        if (player.y >= CH - GROUND_HEIGHT - PLAYER_H) {
+          player.y = CH - GROUND_HEIGHT - PLAYER_H;
+          player.vy = 0;
+          player.grounded = true;
+        }
+
+        const minInterval = 800;
+        const currentInterval = Math.max(minInterval, 2000 - score * 0.15);
+        if (timestamp - lastObs > currentInterval) {
+          let type = 'wall';
+          const r = Math.random();
+
+          if (score > 3000 && r > 0.90) {
+            type = 'bird_swarm';
+          } else if (score > 2000 && r > 0.85) {
+            type = 'tunnel';
+          } else if (score > 500 && r > 0.6) {
+            type = 'bird';
+          }
+
+          if (type === 'wall') {
+            const h = 30 + Math.random() * 40;
+            obstacles.push({
+              x: CW,
+              y: CH - GROUND_HEIGHT - h,
+              w: 20 + Math.random() * 30,
+              h: h,
+              type: 'wall'
+            });
+          } else if (type === 'bird') {
+            const birdColors = ['#2196F3', '#4CAF50', '#9C27B0', '#FF9800'];
+            const color = birdColors[Math.floor(Math.random() * birdColors.length)];
+            const levels = [
+              { y: 120 + Math.random() * 30, wingPhase: Math.random() * Math.PI * 2 },
+              { y: 200 + Math.random() * 50, wingPhase: Math.random() * Math.PI * 2 },
+              { y: 320 + Math.random() * 20, wingPhase: Math.random() * Math.PI * 2 }
+            ];
+            const level = levels[Math.floor(Math.random() * levels.length)];
+            obstacles.push({
+              x: CW,
+              y: level.y,
+              w: 30,
+              h: 15,
+              type: 'bird',
+              speedMult: 1.3,
+              color: color,
+              wingPhase: level.wingPhase
+            });
+          } else if (type === 'tunnel') {
+            const GAP_TOP = 110;
+            const GAP_BOTTOM = 270;
+            obstacles.push({
+              x: CW,
+              y: 0,
+              w: 30 + Math.random() * 20,
+              h: GAP_TOP,
+              type: 'wall'
+            });
+            obstacles.push({
+              x: CW,
+              y: GAP_BOTTOM,
+              w: 30 + Math.random() * 20,
+              h: CH - GROUND_HEIGHT - GAP_BOTTOM,
+              type: 'wall'
+            });
+          } else if (type === 'bird_swarm') {
+            const birdColors = ['#2196F3', '#4CAF50', '#9C27B0', '#FF9800'];
+            const color = birdColors[Math.floor(Math.random() * birdColors.length)];
+            const swarmType = ['bottom', 'top', 'both', 'bottom_wall'][Math.floor(Math.random() * 4)];
+
+            if (swarmType === 'bottom') {
+              const baseY = 320 + Math.random() * 20;
+              const count = 3 + Math.floor(Math.random() * 2);
+              for (let i = 0; i < count; i++) {
+                obstacles.push({
+                  x: CW,
+                  y: baseY + i * 40,
+                  w: 30,
+                  h: 15,
+                  type: 'bird',
+                  speedMult: 1.3,
+                  color: color,
+                  wingPhase: Math.random() * Math.PI * 2
+                });
+              }
+            } else if (swarmType === 'top') {
+              const baseY = 80 + Math.random() * 40;
+              const count = 3 + Math.floor(Math.random() * 3);
+              for (let i = 0; i < count; i++) {
+                obstacles.push({
+                  x: CW,
+                  y: baseY + i * 40,
+                  w: 30,
+                  h: 15,
+                  type: 'bird',
+                  speedMult: 1.3,
+                  color: color,
+                  wingPhase: Math.random() * Math.PI * 2
+                });
+              }
+            } else if (swarmType === 'both') {
+              obstacles.push({ x: CW, y: 100, w: 30, h: 15, type: 'bird', speedMult: 1.3, color: color, wingPhase: Math.random() * Math.PI * 2 });
+              obstacles.push({ x: CW, y: 115, w: 30, h: 15, type: 'bird', speedMult: 1.3, color: color, wingPhase: Math.random() * Math.PI * 2 });
+              obstacles.push({ x: CW, y: 285, w: 30, h: 15, type: 'bird', speedMult: 1.3, color: color, wingPhase: Math.random() * Math.PI * 2 });
+              obstacles.push({ x: CW, y: 300, w: 30, h: 15, type: 'bird', speedMult: 1.3, color: color, wingPhase: Math.random() * Math.PI * 2 });
+            } else if (swarmType === 'bottom_wall') {
+              const baseY = 320;
+              for (let i = 0; i < 3; i++) {
+                obstacles.push({
+                  x: CW,
+                  y: baseY + i * 15,
+                  w: 30,
+                  h: 15,
+                  type: 'bird',
+                  speedMult: 1.3,
+                  color: color,
+                  wingPhase: Math.random() * Math.PI * 2
+                });
+              }
+            }
+          }
+          lastObs = timestamp;
+        }
+
+        for (let i = obstacles.length - 1; i >= 0; i--) {
+          const o = obstacles[i];
+          const obsSpeed = speed * (o.speedMult || 1);
+          o.x -= obsSpeed;
+
+          if (o.x + o.w < 0) {
+            obstacles.splice(i, 1);
+            continue;
+          }
+
+          if (o.type === 'wall') {
+            drawWall(o.x, o.y, o.w, o.h);
+          } else if (o.type === 'bird') {
+            drawBird(o.x, o.y, o.color, o.wingPhase, timestamp);
+          }
+
+          if (collides(player, o)) {
+            if (score > highScore) {
+              highScore = score;
+              createConfetti();
+              try {
+                localStorage.setItem('duskDashHighScore', highScore.toString());
+              } catch (e) {}
+            }
+            explodePlayer();
+            playHitSound();
+            vibrate();
+            gameState = 'gameOver';
+          }
+        }
+
+        ctx.fillStyle = '#FF5722';
+        ctx.fillRect(player.x, player.y, player.w, player.h);
+        ctx.fillStyle = '#000';
+        ctx.fillRect(player.x + 10, player.y + 15, 6, 6);
+        ctx.fillRect(player.x + 24, player.y + 15, 6, 6);
+        ctx.fillRect(player.x + 15, player.y + 35, 10, 2);
+      }
+
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.x += p.vx;
+        p.y += p.vy;
+        p.life -= p.decay;
+        if (p.life <= 0) {
+          particles.splice(i, 1);
+          continue;
+        }
+        ctx.fillStyle = `rgba(255, 87, 34, ${p.life})`;
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, p.radius, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      for (let i = confetti.length - 1; i >= 0; i--) {
+        const c = confetti[i];
+        c.vy += 0.2;
+        c.x += c.vx;
+        c.y += c.vy;
+        c.rotation += c.rotSpeed;
+        c.life -= c.decay;
+        if (c.life <= 0) {
+          confetti.splice(i, 1);
+          continue;
+        }
+        ctx.save();
+        ctx.translate(c.x, c.y);
+        ctx.rotate(c.rotation);
+        ctx.fillStyle = c.color;
+        ctx.fillRect(-3, -10, 6, 20);
+        ctx.restore();
+      }
+
+      const grass = lerpColor([76, 175, 80], [46, 125, 50], t);
+      const dirt = lerpColor([139, 69, 19], [93, 64, 55], t);
+      ctx.fillStyle = `rgb(${grass[0]}, ${grass[1]}, ${grass[2]})`;
+      ctx.fillRect(0, CH - GROUND_HEIGHT, CW, 10);
+      ctx.fillStyle = `rgb(${dirt[0]}, ${dirt[1]}, ${dirt[2]})`;
+      ctx.fillRect(0, CH - GROUND_HEIGHT + 10, CW, GROUND_HEIGHT - 10);
+
+      if (gameState === 'playing') {
+        const textR = Math.floor(51 + (255 - 51) * t);
+        const textG = Math.floor(51 + (255 - 51) * t);
+        const textB = Math.floor(51 + (255 - 51) * t);
+        const textColor = `rgb(${textR}, ${textG}, ${textB})`;
+
+        ctx.fillStyle = textColor;
+        ctx.font = '16px "Press Start 2P", monospace';
+        ctx.textAlign = 'left';
+        ctx.fillText(`SCORE: ${score}`, 20, 30);
+        ctx.fillText(`BEST: ${highScore}`, 20, 60);
+      }
+
+      if (gameState === 'gameOver') {
+        ctx.fillStyle = 'rgba(0,0,0,0.6)';
+        ctx.fillRect(0, 0, CW, CH);
+
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'center';
+        ctx.font = '18px "Press Start 2P", monospace';
+        ctx.fillText('GAME OVER', CW / 2, CH / 2 - 80);
+        ctx.font = '14px "Press Start 2P", monospace';
+        ctx.fillText(`SCORE: ${score}`, CW / 2, CH / 2 - 40);
+        ctx.fillText(`BEST: ${highScore}`, CW / 2, CH / 2 - 20);
+
+        const btnX = CW / 2 - 100;
+        const btnY = CH / 2 + 30;
+        const btnRadius = 60;
+
+        ctx.shadowColor = 'rgba(0,0,0,0.3)';
+        ctx.shadowBlur = 15;
+        ctx.shadowOffsetX = 0;
+        ctx.shadowOffsetY = 5;
+
+        ctx.strokeStyle = '#aaa';
+        ctx.lineWidth = 12;
+        ctx.beginPath();
+        ctx.arc(btnX + btnRadius, btnY + btnRadius, btnRadius, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const gradient = ctx.createRadialGradient(
+          btnX + btnRadius - 10, btnY + btnRadius - 10, 5,
+          btnX + btnRadius, btnY + btnRadius, btnRadius
+        );
+        gradient.addColorStop(0, '#7CFC00');
+        gradient.addColorStop(0.5, '#32CD32');
+        gradient.addColorStop(1, '#008000');
+        ctx.fillStyle = gradient;
+        ctx.beginPath();
+        ctx.arc(btnX + btnRadius, btnY + btnRadius, btnRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.6)';
+        ctx.beginPath();
+        ctx.arc(btnX + btnRadius - 15, btnY + btnRadius - 15, 12, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.font = 'bold 20px "Press Start 2P", monospace';
+        ctx.fillStyle = 'white';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('RESET', btnX + btnRadius, btnY + btnRadius);
+
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+
+      requestAnimationFrame(gameLoop);
+    }
+
+    function resetGame() {
+      gameState = 'playing';
+      obstacles.length = 0;
+      particles.length = 0;
+      confetti.length = 0;
+      trails.length = 0;
+      player.y = CH - GROUND_HEIGHT - PLAYER_H;
+      player.vy = 0;
+      player.grounded = false;
+      score = 0;
+      speed = 3;
+      moon.x = CW + 200;
+    }
+
+    gameLoop();
+  </script>
+</body>
+</html>
